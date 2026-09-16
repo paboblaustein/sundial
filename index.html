@@ -922,7 +922,37 @@ function applyTimes(list){
     return (t===x.time && ov[x.id]==null) ? x : Object.assign({}, x, {time:t, slot:bandKey(t)});
   });
 }
-function rebuildMerged(){ const pr = activeProtocol(); SUPP = applyTimes(pr ? pr.items.slice() : []); BIO = (STORE.labs||[]).slice(); }
+/* ---- multi-day protocols: each plan-day carries its own sheet (model:"multi" + templates + dayMap + phases) ---- */
+function isMulti(pr){ return !!(pr && pr.model==="multi" && pr.dayMap && pr.templates); }
+function protoItemsForDay(n){
+  const pr = activeProtocol(); if(!pr) return [];
+  if(!isMulti(pr)) return pr.items||[];
+  if(!isFinite(n) || n<1 || n>pr.dayMap.length) return [];
+  const t = pr.templates[pr.dayMap[n-1]];
+  return t ? t.items : [];
+}
+function daySupp(date){
+  const pr = activeProtocol(); if(!pr) return [];
+  if(!isMulti(pr)) return SUPP;
+  return applyTimes(protoItemsForDay(dayNumber(date, protoWindow())));
+}
+function phaseForDay(n){
+  const pr = activeProtocol();
+  if(!pr || !pr.phases || !pr.phases.length) return null;
+  const ph = pr.phases.find(p=>n>=p.start && n<=p.end);
+  return ph ? ph.name : null;
+}
+function rebuildMerged(){
+  const pr = activeProtocol();
+  if(isMulti(pr)){
+    const seen={}; const uni=[];
+    pr.dayMap.forEach(tid=>{ ((pr.templates[tid]||{}).items||[]).forEach(it=>{ if(!seen[it.id]){ seen[it.id]=1; uni.push(it); } }); });
+    SUPP = applyTimes(uni);
+  } else {
+    SUPP = applyTimes(pr ? pr.items.slice() : []);
+  }
+  BIO = (STORE.labs||[]).slice();
+}
 rebuildMerged();
 
 const CUMULATIVE = [];
@@ -1087,7 +1117,7 @@ function doseCard(s){
 }
 
 function updateProgress(){
-  const total = SUPP.filter(s=>!RESTING_TODAY.has(s.id)).length;
+  const total = daySupp(VIEW_DATE).filter(s=>!RESTING_TODAY.has(s.id)).length;
   const taken = document.querySelectorAll('#pane-today .dose.taken').length;
   const bar = document.querySelector('#today-progress i');
   const txt = document.querySelector('#today-progress .ptext');
@@ -1111,7 +1141,7 @@ function bulkTake(ids){
   ids.forEach(id=>{
     if(allTaken){ delete day[id]; return; }
     if(day[id]!=null) return;
-    const item = SUPP.find(x=>x.id===id);
+    const item = daySupp(VIEW_DATE).find(x=>x.id===id);
     const sched = item ? effTime(item) : nowMin();
     if(!viewingToday()){ day[id] = sched; backfilled++; }              // other days: always log at plan time
     else if(nowMin() - sched > 45){ day[id] = sched; backfilled++; }   // catch-up bookkeeping: log at plan time
@@ -1123,15 +1153,15 @@ function bulkTake(ids){
     : "Logged "+backfilled+" for "+VIEW_DATE.toLocaleDateString("en-US",{weekday:"short",month:"short",day:"numeric"}));
 }
 function markAll(){
-  bulkTake(SUPP.filter(s=>!RESTING_TODAY.has(s.id)).map(s=>s.id));
+  bulkTake(daySupp(VIEW_DATE).filter(s=>!RESTING_TODAY.has(s.id)).map(s=>s.id));
 }
 function roundAll(key){
   const t = +key.slice(1);
-  bulkTake(SUPP.filter(s=>!RESTING_TODAY.has(s.id) && effTime(s)===t).map(s=>s.id));
+  bulkTake(daySupp(VIEW_DATE).filter(s=>!RESTING_TODAY.has(s.id) && effTime(s)===t).map(s=>s.id));
 }
 
 function dayRounds(){
-  const due = SUPP.filter(s=>!RESTING_TODAY.has(s.id));
+  const due = daySupp(VIEW_DATE).filter(s=>!RESTING_TODAY.has(s.id));
   const byTime = {};
   due.forEach(s=>{ const t=effTime(s); (byTime[t] = byTime[t]||[]).push(s); });
   return Object.keys(byTime).map(Number).sort((a,b)=>a-b).map(t=>({time:t, key:"t"+t, items:byTime[t]}));
@@ -1141,13 +1171,15 @@ function renderToday(){
   const act = activeProtocol();
   const w = protoWindow();
   const dn = dayNumber(VIEW_DATE, w);
+  const dayItems = daySupp(VIEW_DATE);
+  const phase = (act && !w.unset && dn>=1 && dn<=w.days) ? phaseForDay(dn) : null;
   const tk = $("#today-kicker");
-  if(tk) tk.textContent = (act?act.name:"No protocol yet")+(act && !w.unset && dn>=1 && dn<=w.days ? " · day "+dn+" of "+w.days : "");
+  if(tk) tk.textContent = (phase || (act?act.name:"No protocol yet"))+(act && !w.unset && dn>=1 && dn<=w.days ? " · day "+dn+" of "+w.days : "");
   const dl = $("#day-label");
   if(dl) dl.innerHTML = VIEW_DATE.toLocaleDateString("en-US",{weekday:"long",month:"short",day:"numeric"})+`<span class="dl-sub">${relDayLabel(VIEW_DATE)}</span>`;
   const dnav = document.querySelector("#pane-today .day-nav"); if(dnav) dnav.style.display = SUPP.length?"":"none";
   $("#pane-today").classList.toggle("future-view", viewIsFuture());
-  const tp = $("#today-progress"); if(tp) tp.style.display = SUPP.length?"":"none";
+  const tp = $("#today-progress"); if(tp) tp.style.display = (SUPP.length && dayItems.length) ? "" : "none";
   if(!SUPP.length){
     const eb = el("div","empty-state");
     eb.innerHTML = `<div class="es-mark">${SLOT_ICON.morning}</div>
@@ -1167,6 +1199,14 @@ function renderToday(){
       + `<button class="db-back">Back to today</button>`;
     b.querySelector(".db-back").addEventListener("click", ()=>setViewDate(new Date()));
     host.appendChild(b);
+  }
+  if(!dayItems.length){
+    const inWin = !w.unset && dn>=1 && dn<=w.days;
+    const f = d => d.toLocaleDateString("en-US",{month:"short",day:"numeric"});
+    const nb = el("div","day-banner");
+    nb.innerHTML = `<p>${inWin ? "Nothing is scheduled on this day's sheet." : "This date falls outside the protocol window ("+f(w.start)+" – "+f(w.end)+")."}</p>`;
+    host.appendChild(nb);
+    updateProgress(); return;
   }
   const info = shiftInfo(); const moves = Object.keys(info);
   if(moves.length){
@@ -1221,16 +1261,21 @@ function protoWindow(){
 }
 function dayNumber(d, w){ return Math.round((d - w.start)/86400000)+1; }
 function rxCoursesFor(d, w){
+  const pr = activeProtocol();
+  if(isMulti(pr)){
+    return protoItemsForDay(dayNumber(d, w)).filter(isRxItem)
+           .map(x=>x.name).filter((v,i,a)=>a.indexOf(v)===i);
+  }
   const n = dayNumber(d, w);
   return SUPP.filter(x=>x.courseDays && n>=1 && n<=x.courseDays)
              .map(x=>x.name).filter((v,i,a)=>a.indexOf(v)===i);
 }
 function adherence(d){
   const tk = (STORE.taken||{})[d.toDateString()];
-  const total = SUPP.length;
-  if(!tk || !total) return null;
-  const n = Object.keys(tk).length;
-  return n>=total ? "done" : (n>0 ? "part" : null);
+  const items = daySupp(d);
+  if(!tk || !items.length) return null;
+  const n = items.filter(x=>tk[x.id]!=null).length;   // count only items actually on that day's sheet
+  return n>=items.length ? "done" : (n>0 ? "part" : null);
 }
 function renderWeek(){
   const host = $("#cal-months"); if(!host) return;
@@ -1299,7 +1344,8 @@ function renderWeek(){
     const bits = [
       d.toLocaleDateString("en-US",{weekday:"short",month:"short",day:"numeric"}),
       "day "+dn+(w.days?" of "+w.days:""),
-      SUPP.length+" items",
+      phaseForDay(dn),
+      (dc=>dc+" item"+(dc===1?"":"s"))(daySupp(d).length),
       (tk?Object.keys(tk).length+" taken":(d<today?"none logged":null)),
       (courses.length?courses.join(" & ")+" course day":null)
     ].filter(Boolean);
@@ -1601,6 +1647,69 @@ function parseSuppText(text){
   out.forEach(it=>{ const m = it.name.match(RX_RE); if(m && courseMap[norm(m[0])]) it.courseDays = courseMap[norm(m[0])]; });
   return out;
 }
+
+/* ---- multi-day documents: split a day-sheet protocol into per-day buckets ---- */
+const DAY_HDR_RE = /^\s*DAY\s+(\d{1,3})\b(?!\s*OF\b)/i;
+function splitDays(text){
+  const rawLines = text.split(/\n/);
+  // pdf text runs sometimes break "DAY" and its number onto separate lines — stitch those back
+  const lines=[];
+  for(let i=0;i<rawLines.length;i++){
+    const a=rawLines[i], b=rawLines[i+1];
+    if(/^\s*DAY\s*$/i.test(a) && b!=null && /^\s*\d{1,3}\s*$/.test(b)){ lines.push("DAY "+b.trim()); i++; }
+    else lines.push(a);
+  }
+  const days=[]; const pre=[]; let cur=null;
+  for(const ln of lines){
+    const m = ln.match(DAY_HDR_RE);
+    if(m && +m[1]>=1 && +m[1]<=366){
+      if(cur) days.push(cur);
+      cur = {n:+m[1], lines:[ln]};
+    } else if(cur) cur.lines.push(ln);
+    else pre.push(ln);
+  }
+  if(cur) days.push(cur);
+  return {days, preamble:pre.join("\n")};
+}
+function titleCase(s){
+  return s.toLowerCase().replace(/\b[a-z]/g, c=>c.toUpperCase())
+          .replace(/\bAnd\b/g,"and").replace(/\bOf\b/g,"of").replace(/\bThe\b/g,"the");
+}
+function dayPhase(linesArr){
+  for(const ln of linesArr){
+    const m = ln.match(/^\s*(?:MONTH|PHASE)\s+(\d+)\s*[·:\-–—]?\s*(.*)$/i);
+    if(m){
+      const title = (m[2]||"").trim().replace(/[·:\-–—]+$/,"").trim();
+      return "Month "+m[1]+(title && title.length<=40 ? " · "+titleCase(title) : "");
+    }
+  }
+  return null;
+}
+function buildMultiDay(split, src){
+  let lastPhase = null;
+  const days = split.days.map(b=>{
+    const items = parseSuppText(b.lines.join("\n"));
+    const ph = dayPhase(b.lines); if(ph) lastPhase = ph;
+    return {n:b.n, items, phase:lastPhase};
+  });
+  const templates={}, dayMap=[], sigToTid={};
+  let tSeq=0;
+  days.forEach(d=>{
+    const stack = d.items.filter(it=>!it.skip).map((it,j)=>mkStackItem(it, src, j, true));
+    const sig = stack.map(x=>x.id+"|"+x.dose+"|"+x.food).sort().join("~") || "empty";
+    let tid = sigToTid[sig];
+    if(!tid){ tid = "t"+(++tSeq); sigToTid[sig] = tid; templates[tid] = {items:stack}; }
+    dayMap.push(tid);
+  });
+  const phases=[];
+  days.forEach((d,i)=>{
+    if(!d.phase) return;
+    const last = phases[phases.length-1];
+    if(last && last.name===d.phase) last.end = i+1;
+    else phases.push({name:d.phase, start:i+1, end:i+1});
+  });
+  return {days, templates, dayMap, phases};
+}
 function statusFor(v, d){
   const flo = d.flo!=null?d.flo:d.lo, fhi = d.fhi!=null?d.fhi:d.hi;
   if(v < d.lo) return {cls:"alert", label:"Below range ↓", mi:"low", dir:"below"};
@@ -1636,14 +1745,16 @@ function classifyText(text){
 }
 
 /* ---- committing imports ---- */
-function mkStackItem(it, src, n){
+function mkStackItem(it, src, n, stable){
   const isRx = /prescription/.test(it.note||"");
+  const tt = it.time!=null ? it.time : (SLOT_DEFAULT_MIN[it.slot]!=null ? SLOT_DEFAULT_MIN[it.slot] : 420);
   const why = [{t:"west", e:"imported", x:"Imported from "+src+". Timing follows the protocol's own schedule where stated — confirm details with your practitioner."}];
   if(isRx) why.unshift({t:"flag", e:"prescription", x:"Prescription medication — dosing and changes belong with your prescriber. Dosely only mirrors the schedule."});
   return {
-    id:"u-"+slug(it.name)+"-"+Date.now().toString(36)+n,
+    // stable ids repeat across days so the same item shares history & stack identity in multi-day plans
+    id: stable ? "u-"+slug(it.name)+"-"+tt : "u-"+slug(it.name)+"-"+Date.now().toString(36)+n,
     name:it.name, brand:(isRx?"Rx · ":"")+"Imported · "+src, pill:"+", cat:isRx?"Prescriptions":"Imported",
-    slot:it.slot, time:(it.time!=null?it.time:(SLOT_DEFAULT_MIN[it.slot]!=null?SLOT_DEFAULT_MIN[it.slot]:420)), food:it.food, carrier:it.carrier, dose:it.dose||"see label",
+    slot:it.slot, time:tt, food:it.food, carrier:it.carrier, dose:it.dose||"see label",
     flag:isRx?"Prescription":undefined,
     courseDays: it.courseDays,
     why
@@ -1654,7 +1765,12 @@ function commitSupps(items, src){
   let added=0;
   for(const it of items){
     if(it.st!=="new" || it.skip) continue;
-    pr.items.push(mkStackItem(it, src, added));
+    if(isMulti(pr)){
+      const si = mkStackItem(it, src, added, true);
+      Object.values(pr.templates).forEach(t=>t.items.push(Object.assign({}, si)));   // a hand-added item runs daily
+    } else {
+      pr.items.push(mkStackItem(it, src, added));
+    }
     added++;
   }
   saveStore(STORE); renderAll();
@@ -1665,9 +1781,31 @@ function commitReplace(items, src){
   const keep = items.filter(it=>!it.skip);
   const w = PENDING_WINDOW || {}; PENDING_WINDOW = null;
   if(w.start){ pr.startDate=w.start; pr.endDate=w.end||null; pr.lengthDays=w.days||null; }
+  if(isMulti(pr)){ delete pr.model; delete pr.templates; delete pr.dayMap; delete pr.phases; }
   pr.items = keep.map((it,i)=>mkStackItem(it, src, i));
   saveStore(STORE); renderAll();
   return keep.length;
+}
+function commitMultiDay(parsed, src, mode, name){
+  const w = PENDING_WINDOW || {}; PENDING_WINDOW = null;
+  const len = parsed.dayMap.length;
+  const startISO = w.start || new Date().toISOString();
+  const sd = new Date(startISO);
+  const base = {
+    model:"multi", templates:parsed.templates, dayMap:parsed.dayMap, phases:parsed.phases,
+    startDate:startISO, lengthDays:len,
+    endDate:new Date(sd.getFullYear(), sd.getMonth(), sd.getDate()+len-1).toISOString(),
+    items:[]
+  };
+  if(mode==="replace"){
+    const pr = ensureActive();
+    Object.assign(pr, base);
+  } else {
+    const pr = Object.assign({id:"p-"+Date.now().toString(36), name:name||src||"New protocol", createdAt:new Date().toISOString()}, base);
+    STORE.protocols.push(pr); STORE.activeProtocolId = pr.id;
+  }
+  saveStore(STORE); renderAll();
+  return len;
 }
 function commitNewProtocol(items, src, name){
   const keep = items.filter(it=>!it.skip);
@@ -1785,6 +1923,50 @@ function reviewSupps(items, src){
   });
   p.querySelector("#scan-reset").addEventListener("click", resetScan);
 }
+function reviewMultiDay(parsed, src){
+  $(IO.loading).classList.remove("show");
+  const p = $(IO.parsed);
+  const nDays = parsed.dayMap.length;
+  const nPatterns = Object.keys(parsed.templates).length;
+  const counts = parsed.dayMap.map(tid=>parsed.templates[tid].items.length);
+  const minC = Math.min.apply(null, counts), maxC = Math.max.apply(null, counts);
+  const phaseLine = parsed.phases.length ? parsed.phases.map(ph=>`${ph.name} (days ${ph.start}–${ph.end})`).join(" · ") : null;
+  const winDesc = describeWindow(PENDING_WINDOW);
+  const d1 = parsed.templates[parsed.dayMap[0]].items;
+  const rows = d1.slice(0,40).map(it=>`
+    <div class="mi-row"><span class="mi-badge new">＋</span>
+      <div class="mi-main"><b>${it.name}</b><span>${[it.dose!=="see label"?it.dose:null, fmtTime(it.time), it.food].filter(Boolean).join(" · ")}</span></div>
+    </div>`).join("");
+  const act = activeProtocol();
+  p.innerHTML = `${scanHeader(src)}
+    <div class="mi-note"><b>Full plan recognized: ${nDays} days, each with its own sheet.</b> ${nPatterns} distinct day-pattern${nPatterns===1?"":"s"} · ${minC===maxC ? minC+" items/day" : minC+"–"+maxC+" items/day"}${phaseLine?`<br>${phaseLine}`:""}</div>
+    <div class="mi-note" style="margin-top:-4px"><b>Calendar window:</b> ${winDesc || nDays+" days — set the start date on the Plan tab after saving"}</div>
+    <div style="font-family:var(--mono);font-size:10px;letter-spacing:.08em;text-transform:uppercase;color:var(--ink-faint);margin:10px 0 6px">Day 1 preview</div>
+    <div class="mi-list">${rows}</div>
+    <button class="btn-primary" id="scan-new">Save as a new protocol</button>
+    ${act?`<button class="btn-replace" id="scan-replace">Replace “${act.name}” with this</button>`:""}
+    <button class="btn-ghost" id="scan-reset">Cancel</button>`;
+  p.classList.add("show");
+  p.querySelector("#scan-new").addEventListener("click", ()=>{
+    const suggested = src.replace(/\.pdf$/i,"").replace(/[_-]+/g," ").trim().slice(0,40) || "New protocol";
+    const nm = (prompt("Name this protocol:", suggested)||"").trim();
+    if(!nm) return;
+    const wd = describeWindow(PENDING_WINDOW);
+    const n = commitMultiDay(parsed, src, "new", nm);
+    toast(`“${nm}” saved & active — ${n}-day plan`+(wd?" · "+wd:""));
+    resetScan(); setTimeout(()=>setTab("today"), 800);
+  });
+  const rep = p.querySelector("#scan-replace");
+  if(rep) rep.addEventListener("click", ()=>{
+    const a = activeProtocol();
+    const wd = describeWindow(PENDING_WINDOW);
+    if(!confirm(`Replace everything in “${a.name}” with this ${nDays}-day plan?`+(wd?"\nCalendar window becomes: "+wd:"\n(No dates found in the document — set the start date on the Plan tab)"))) return;
+    const n = commitMultiDay(parsed, src, "replace");
+    toast(`“${a.name}” replaced — ${n}-day plan`+(wd?" · "+wd:""));
+    resetScan(); setTimeout(()=>setTab("today"), 800);
+  });
+  p.querySelector("#scan-reset").addEventListener("click", resetScan);
+}
 function reviewLabs(items, src){
   $(IO.loading).classList.remove("show");
   const p = $(IO.parsed);
@@ -1817,7 +1999,7 @@ async function readPdfText(file){
   pdfjs.GlobalWorkerOptions.workerSrc = "./vendor/pdf.worker.min.mjs";
   const doc = await pdfjs.getDocument({data: await file.arrayBuffer()}).promise;
   let text="";
-  for(let i=1;i<=Math.min(doc.numPages,15);i++){
+  for(let i=1;i<=Math.min(doc.numPages,120);i++){
     const pg = await doc.getPage(i);
     const tc = await pg.getTextContent();
     text += tc.items.map(it=>it.str).join("\n")+"\n";
@@ -1835,6 +2017,17 @@ async function handleDoc(file, bias){
       }
       let dayNote = "";
       PENDING_WINDOW = parseWindow(text.slice(0, 1500));
+      const split = splitDays(text);
+      if(split.days.length >= 2){
+        // multi-day day-sheet plan: classify on the first sheet, then import every day
+        const c0 = classifyText(split.days[0].lines.join("\n"));
+        if(!(c0.type==="labs" && bias!=="supp")){
+          if(bias==="labs") toast("That reads as a protocol, not a lab report — importing the full plan");
+          PENDING_WINDOW = PENDING_WINDOW || {};
+          if(!PENDING_WINDOW.days) PENDING_WINDOW.days = split.days.length;
+          return reviewMultiDay(buildMultiDay(split, file.name), file.name);
+        }
+      }
       const nextDay = text.search(/\bDAY\s+(?:[2-9]|\d{2,})\b/i);
       if(nextDay > 200){ text = text.slice(0, nextDay); dayNote = " · multi-day plan — imported Day 1's schedule"; }
       const c = classifyText(text);
@@ -1925,7 +2118,13 @@ async function lookupUPC(code){
 }
 
 /* ---- reminders ---- */
-function alertRounds(){ return dayRounds().map(r=>({time:r.time, names:r.items.map(x=>x.name)})); }
+function alertRounds(){
+  // alerts always follow the REAL today's sheet, whatever day the pager is viewing
+  const due = daySupp(new Date()).filter(s=>!RESTING_TODAY.has(s.id));
+  const byTime = {};
+  due.forEach(s=>{ (byTime[s.time] = byTime[s.time]||[]).push(s.name); });
+  return Object.keys(byTime).map(Number).sort((a,b)=>a-b).map(t=>({time:t, names:byTime[t]}));
+}
 async function enableAlerts(){
   const LN = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.LocalNotifications;
   if(LN){
@@ -1999,7 +2198,7 @@ function renderProtocolList(){
   host.innerHTML = prs.map(pr=>`
     <div class="proto-row ${pr.id===STORE.activeProtocolId?"active":""}" data-id="${pr.id}">
       <span class="proto-dot"></span>
-      <div class="proto-main"><b>${pr.name}</b><span>${pr.items.length} item${pr.items.length===1?"":"s"}</span></div>
+      <div class="proto-main"><b>${pr.name}</b><span>${isMulti(pr) ? pr.dayMap.length+"-day plan" : pr.items.length+" item"+(pr.items.length===1?"":"s")}</span></div>
       <button class="proto-del" data-del="${pr.id}" aria-label="Delete">✕</button>
     </div>`).join("");
   host.querySelectorAll(".proto-row").forEach(r=>r.addEventListener("click", e=>{
@@ -2009,7 +2208,7 @@ function renderProtocolList(){
   }));
   host.querySelectorAll(".proto-del").forEach(b=>b.addEventListener("click", ()=>{
     const pr = prs.find(x=>x.id===b.dataset.del);
-    if(!confirm("Delete “"+pr.name+"” ("+pr.items.length+" items)?")) return;
+    if(!confirm("Delete “"+pr.name+"” ("+(isMulti(pr) ? pr.dayMap.length+"-day plan" : pr.items.length+" items")+")?")) return;
     deleteProtocol(b.dataset.del); renderProtocolList();
   }));
 }
@@ -2056,6 +2255,13 @@ function setTab(tab){
 
 function setItemTime(id, minutes){
   const pr = activeProtocol(); if(!pr) return;
+  if(isMulti(pr)){
+    let hits = 0;
+    Object.values(pr.templates).forEach(t=>t.items.forEach(x=>{ if(x.id===id){ x.time = minutes; x.slot = bandKey(minutes); hits++; } }));
+    saveStore(STORE); renderAll();
+    toast("Moved to "+fmtTime(minutes)+(hits>1 ? " — on every day that includes it" : ""));
+    return;
+  }
   const mine = pr.items.find(x=>x.id===id);
   if(mine){ mine.time = minutes; mine.slot = bandKey(minutes); }
   saveStore(STORE); renderAll();
@@ -2091,7 +2297,7 @@ function mineralOf(x){ const m=x.name.match(MINERAL_RE); return m ? m[1].toLower
 /* Recompute today's shifts purely from what has actually been taken. Idempotent. */
 function runReflow(){
   const tk = (STORE.taken && STORE.taken[todayKey()]) || {};   // reflow always works on the real today
-  const due = SUPP.filter(x=>!RESTING_TODAY.has(x.id));
+  const due = daySupp(new Date()).filter(x=>!RESTING_TODAY.has(x.id));
   const takenItems = due.filter(x=>tk[x.id]!=null).map(x=>({x, at:tk[x.id]}));
   const shifts={}, info={};
   for(const p of due){
@@ -2134,7 +2340,7 @@ function toggleTaken(id){
   STORE.taken = STORE.taken||{}; const day = STORE.taken[viewKey()] = STORE.taken[viewKey()]||{};
   const was = day[id]!=null;
   if(was){ delete day[id]; if(viewingToday()) runReflow(); else saveStore(STORE); renderAll(); return false; }
-  const item = SUPP.find(x=>x.id===id);
+  const item = daySupp(VIEW_DATE).find(x=>x.id===id);
   const sched = item ? effTime(item) : nowMin();
   if(!viewingToday()){ day[id] = sched; saveStore(STORE); renderAll(); return true; }   // back-fill at plan time, no reshuffle
   const late = nowMin() - sched;
@@ -2182,6 +2388,12 @@ $("#file-doc").addEventListener("change", e=>{ const f=e.target.files[0]; e.targ
 $("#note-parse").addEventListener("click", ()=>{
   const t=$("#note-text").value.trim(); if(!t) return;
   hidePanels(); $("#scan-idle").style.display="none";
+  const split = splitDays(t);
+  if(split.days.length >= 2){
+    PENDING_WINDOW = parseWindow(t.slice(0, 1500)) || {};
+    if(!PENDING_WINDOW.days) PENDING_WINDOW.days = split.days.length;
+    return reviewMultiDay(buildMultiDay(split, "your note"), "your note");
+  }
   reviewSupps(parseSuppText(t), "your note");
 });
 $("#upc-go").addEventListener("click", ()=>{
